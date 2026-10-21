@@ -172,6 +172,10 @@ create trigger ul_company_holidays_touch
 
 alter table ul_company_holidays enable row level security;
 
+-- 2026-10-30 부터 Supabase 가 새 테이블에 Data API 권한을 자동으로 주지 않는다 → 직접 부여(접근 제한은 아래 RLS 정책이 한다)
+grant select, insert, update, delete on public.ul_company_holidays to authenticated;
+grant select, insert, update, delete on public.ul_company_holidays to service_role;
+
 drop policy if exists ul_ch_read   on ul_company_holidays;
 drop policy if exists ul_ch_insert on ul_company_holidays;
 drop policy if exists ul_ch_update on ul_company_holidays;
