@@ -6,8 +6,9 @@
 /* ───────────────────────── 1. 상수 ───────────────────────── */
 const LS_KEY = 'urolink_leave_v1';
 /* 배포 버전 — index.html 의 ?v= 값과 version.json 과 반드시 동일하게 유지 */
-const APP_VERSION = '20261012b';
+const APP_VERSION = '20261106a';
 
+const NL = String.fromCharCode(10);   // alert/confirm 문구의 줄바꿈
 const HALF_TYPES = ['오전반차', '오후반차'];
 /* 경조사는 연차와 별도 휴가라 잔여 연차에서 차감하지 않는다 */
 const DEDUCT_TYPES = ['연차', '오전반차', '오후반차'];
@@ -22,6 +23,19 @@ function ymd(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + p
 function today() { return ymd(new Date()); }
 function parseD(s) { if (!s) return null; const p = String(s).slice(0, 10).split('-'); const d = new Date(+p[0], +p[1] - 1, +p[2]); return isNaN(d) ? null : d; }
 function fmtDate(s) { return s ? String(s).slice(0, 10).replace(/-/g, '.') : '-'; }
+/* onclick="fn('…')" 처럼 HTML 속성 안의 JS 문자열에 넣을 값 — 먼저 JS 이스케이프, 그다음 HTML 이스케이프.
+   (esc 만 쓰면 &#39; 가 속성 파싱 때 다시 ' 로 돌아와 문자열을 탈출할 수 있다) */
+const jsq = s => esc(String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\r\n]/g, ' '));
+/* createdAt/decidedAt 은 UTC ISO 로 저장된다 — 그대로 앞 10자를 쓰면 한국 시간 새벽(00~09시)에는 '어제' 날짜가 된다.
+   화면·문서번호에 쓸 때는 이 함수로 '이 컴퓨터의 날짜'로 바꾼다. */
+function isoDay(s) {
+  if (!s) return '';
+  const str = String(s);
+  if (str.length > 10 && str.indexOf('T') > 0) { const d = new Date(str); if (!isNaN(d)) return ymd(d); }
+  return str.slice(0, 10);
+}
+const MAX_SPAN_DAYS = 366;   // 한 번에 신청할 수 있는 최대 기간 — 연도를 잘못 입력해 수십만 일을 계산하느라 화면이 멈추는 것도 막는다
+const spanDays = (s, e) => { const a = parseD(s), b = parseD(e); return a && b ? Math.round((b - a) / 86400000) : 0; };
 function addYearsD(d, n) { const r = new Date(d); r.setFullYear(r.getFullYear() + n); return r; }
 function toast(msg) {
   $('toast-msg').textContent = msg || '저장되었습니다';
@@ -81,6 +95,7 @@ const isRemote = () => MODE === 'remote';
 const isAdmin = () => !!(ME && ME.role === 'admin');
 const clone = o => JSON.parse(JSON.stringify(o));
 
+let SAVE_SEQ = 0;    // 저장할 때마다 +1 — 서버에서 새로 받아오는 사이에 내가 바꾼 게 있으면 받은 데이터로 덮어쓰지 않기 위해
 function blankDB() { return { leaves: [], holidays: [], employees: [], meta: { ver: 1 } }; }
 function fixShape() {
   const b = blankDB();
@@ -103,6 +118,7 @@ function loadLocal() {
 }
 
 function save(silent) {
+  SAVE_SEQ++;
   try { localStorage.setItem(isRemote() ? LS_KEY + '_cache' : LS_KEY, JSON.stringify(DB)); } catch (e) {}
   if (isRemote()) pushDiff(silent);
   else if (!silent) toast();
@@ -174,11 +190,13 @@ async function pushDiff(silent) {
   if (!silent) syncOk();
 }
 
-async function pullRemote() {
+async function pullRemote(seq) {
   const names = Object.keys(COLLS);
   const res = await Promise.all([
     SB.from('ul_profiles').select('id,email,display_name,department,job_title,phone,role,hire_date,adjust_days,active').order('display_name')
   ].concat(names.map(n => SB.from(COLLS[n]).select('id,data'))));
+  /* 받아오는 사이에 내가 저장한 게 있으면(아직 서버에 안 올라갔을 수 있다) 받은 값으로 덮어쓰면 내 변경이 사라진다 */
+  if (seq != null && seq !== SAVE_SEQ) return false;
   const pf = res[0];
   let cached = null;
   try { cached = JSON.parse(localStorage.getItem(LS_KEY + '_cache') || 'null'); } catch (e) {}
@@ -199,7 +217,19 @@ async function pullRemote() {
   CMP_MAP = null;
   if (!pf.error) PROFILES = pf.data || [];
   SHADOW = clone(DB);
+  return true;
 }
+/* 다른 사람이 낸 신청·처리한 결과를 반영 — 탭으로 돌아올 때, 승인 관리를 열 때.
+   (로그인할 때 한 번만 불러오면 관리자 화면에 새 신청이 안 보이고, 오래된 복사본으로 승인하다 신청자의 수정을 덮어쓸 수 있다) */
+let CUR_PAGE = 'dashboard';
+async function refreshData() {
+  if (!isRemote() || !SB || SYNCING || !ME) return;
+  const seq = SAVE_SEQ;
+  try {
+    if (await pullRemote(seq) && !document.querySelector('.modal.show')) showPage(CUR_PAGE, true);
+  } catch (e) { console.warn('[새로고침 실패]', e); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshData(); checkVersion(); } });
 
 /* ───────────────────────── 5. 인증 ───────────────────────── */
 function showLogin() { document.body.classList.add('locked'); $('login-screen').classList.add('on'); setTimeout(() => $('lg-email').focus(), 100); }
@@ -210,7 +240,9 @@ async function doLogin() {
   const email = $('lg-email').value.trim(), pw = $('lg-pw').value;
   if (!email || !pw) return lgMsg('이메일과 비밀번호를 입력해주세요.');
   $('lg-btn').disabled = true; lgMsg('로그인 중...');
-  const { data, error } = await SB.auth.signInWithPassword({ email, password: pw });
+  let data, error;
+  try { ({ data, error } = await SB.auth.signInWithPassword({ email, password: pw })); }
+  catch (e) { error = { message: '네트워크 오류 — 인터넷 연결을 확인해주세요.' }; }   // 예외가 나면 버튼이 '로그인 중...' 으로 영영 잠긴다
   $('lg-btn').disabled = false;
   if (error) {
     const m = String(error.message || '');
@@ -231,8 +263,14 @@ async function afterLogin(session) {
     lgMsg('접속이 차단된 계정입니다. 관리자에게 문의해주세요.');
     return;
   }
+  try { await pullRemote(); }
+  catch (e) {
+    console.error(e);
+    lgMsg('데이터를 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 시도해주세요.');
+    showLogin();
+    return;
+  }
   hideLogin();
-  await pullRemote();
   startApp();
 }
 
@@ -278,7 +316,7 @@ function notifyCeoOfSubmission(l) {
   if (!ceos.length) return;
   const requester = (PROFILES || []).find(p => p.id === l.requesterId);
   const html = `<p>${esc(l.requesterName)}${l.requesterDept ? ' (' + esc(l.requesterDept) + ')' : ''}님이 휴가를 신청했습니다.</p>
-    <p>구분: ${esc(l.type)}<br>기간: ${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${l.days}일)<br>사유: ${esc(l.reason || '-')}</p>
+    <p>구분: ${esc(l.type)}<br>기간: ${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${num(l.days)}일)<br>사유: ${esc(l.reason || '-')}</p>
     <p><a href="${esc(appLink())}">연차관리 시스템에서 확인하기</a></p>`;
   sendMail(ceos, `[연차신청] ${l.requesterName} · ${l.type} 승인 요청`, html,
     `${l.requesterName} (연차관리 시스템)`, requester ? requester.email : '');
@@ -288,7 +326,7 @@ function notifyRequesterOfDecision(l) {
   if (!p || !p.email) return;
   const ok = l.status === '승인';
   const html = `<p>신청하신 휴가가 <b>${ok ? '승인' : '반려'}</b>되었습니다.</p>
-    <p>구분: ${esc(l.type)}<br>기간: ${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${l.days}일)<br>처리자: ${esc(l.decidedBy || '-')}</p>
+    <p>구분: ${esc(l.type)}<br>기간: ${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${num(l.days)}일)<br>처리자: ${esc(l.decidedBy || '-')}</p>
     ${!ok && l.rejectReason ? `<p>반려 사유: ${esc(l.rejectReason)}</p>` : ''}
     <p><a href="${esc(appLink())}">연차관리 시스템에서 확인하기</a></p>`;
   sendMail([p.email], `[연차${ok ? '승인' : '반려'}] ${l.type} ${fmtDate(l.startDate)}`, html,
@@ -297,9 +335,11 @@ function notifyRequesterOfDecision(l) {
 
 /* ───────────────────────── 6. 라우팅 ───────────────────────── */
 const PAGES = ['dashboard', 'apply', 'calendar', 'approvals', 'employees', 'holidays'];
-function showPage(p) {
+function showPage(p, noRefresh) {
   if (!PAGES.includes(p)) p = 'dashboard';
   if ((p === 'approvals' || p === 'employees' || p === 'holidays') && !isAdmin()) p = 'dashboard';
+  CUR_PAGE = p;
+  if (p === 'approvals' && !noRefresh) refreshData();   // 새 신청이 와 있을 수 있다
   PAGES.forEach(x => { $('page-' + x).classList.toggle('active', x === p); });
   document.querySelectorAll('.nav-link[data-page]').forEach(el => el.classList.toggle('active', el.dataset.page === p));
   if (p === 'dashboard') renderDashboard();
@@ -337,9 +377,10 @@ function renderDashboard() {
     <div class="wt-fact"><div class="l">수동조정</div><b class="${adjust < 0 ? 'rd' : ''}">${adjust >= 0 ? '+' : ''}${adjust}</b><div class="s">일</div></div>
     <div class="wt-fact"><div class="l">대기중 신청</div><b>${(DB.leaves || []).filter(l => l.requesterId === ME.id && l.status === '대기').length}</b><div class="s">건</div></div>
   `;
-  const now = new Date(), ms = pad(now.getMonth() + 1);
-  const monthLeaves = (DB.leaves || []).filter(l => l.status === '승인' && String(l.startDate).slice(0, 7) === now.getFullYear() + '-' + ms)
-    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  /* 이번 달에 걸쳐 있는 휴가 전부 — 지난달에 시작해 이번 달까지 이어지는 휴가도 포함 */
+  const now = new Date(), mStart = ymd(new Date(now.getFullYear(), now.getMonth(), 1)), mEnd = ymd(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+  const monthLeaves = (DB.leaves || []).filter(l => l.status === '승인' && String(l.startDate) <= mEnd && String(l.endDate || l.startDate) >= mStart)
+    .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
   $('dash-month-list').innerHTML = monthLeaves.length ? monthLeaves.map(l =>
     `<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px">
        <span>${l.requesterDept ? esc(l.requesterDept) + ' · ' : ''}${esc(l.requesterName)}${l.requesterTitle ? ' ' + esc(l.requesterTitle) : ''} · ${esc(l.type)}</span>
@@ -451,7 +492,7 @@ function isOffDay(s) { const d = parseD(s); return !d || d.getDay() === 0 || d.g
 /* 기간 안의 '평일인데 공휴일'인 날들 — 연차 일수에서 제외된 날을 보여주기 위해 쓴다 */
 function holidaysOnWeekdays(s, e) {
   const a = parseD(s), b = parseD(e), out = [];
-  if (!a || !b || b < a) return out;
+  if (!a || !b || b < a || spanDays(s, e) > MAX_SPAN_DAYS) return out;
   for (let d = new Date(a); d <= b; d.setDate(d.getDate() + 1)) {
     const k = ymd(d), wd = d.getDay();
     if (wd !== 0 && wd !== 6 && holidayName(k)) out.push({ date: k, name: holidayName(k) });
@@ -460,7 +501,7 @@ function holidaysOnWeekdays(s, e) {
 }
 /* 근무일 수 — 주말과 공휴일은 연차를 쓰지 않는다 */
 function countWorkdays(s, e) {
-  const a = parseD(s), b = parseD(e); if (!a || !b || b < a) return 0;
+  const a = parseD(s), b = parseD(e); if (!a || !b || b < a || spanDays(s, e) > MAX_SPAN_DAYS) return 0;
   let n = 0;
   for (let d = new Date(a); d <= b; d.setDate(d.getDate() + 1)) if (!isOffDay(ymd(d))) n++;
   return n;
@@ -473,6 +514,9 @@ function applyDaysRecalc() {
   if (half && s && isOffDay(s)) {
     days = 0;
     note = ' (쉬는 날은 신청할 수 없습니다' + (holidayName(s) ? ': ' + holidayName(s) : '') + ')';
+  } else if (!half && s && e && spanDays(s, e) > MAX_SPAN_DAYS) {
+    days = 0;
+    note = ' (한 번에 최대 1년까지 신청할 수 있습니다)';
   } else if (!half && s && e) {
     const h = holidaysOnWeekdays(s, e);
     if (h.length) note = ' (휴일 ' + h.length + '일 제외: ' + h.map(x => x.name).join(', ') + ')';
@@ -482,16 +526,30 @@ function applyDaysRecalc() {
   const remain = ME.hire_date ? remainingDays(ME) : null;
   $('ap-remain-view').textContent = remain == null ? '-' : remain;
 }
+/* 내 신청(반려 제외) 중 이 기간과 겹치는 것. 오전반차+오후반차처럼 같은 날 서로 다른 반차는 겹치지 않는다. */
+function findOverlap(start, end, type, ignoreId) {
+  const half = HALF_TYPES.includes(type);
+  return (DB.leaves || []).find(l => {
+    if (l.requesterId !== ME.id || l.status === '반려' || l.id === ignoreId) return false;
+    if (!(start <= String(l.endDate) && end >= String(l.startDate))) return false;
+    if (half && HALF_TYPES.includes(l.type) && l.type !== type) return false;
+    return true;
+  });
+}
 function submitApply() {
   const type = $('ap-type').value, start = $('ap-start').value;
   const half = HALF_TYPES.includes(type);
   const end = half ? start : $('ap-end').value;
   if (!start || !end) return alert('날짜를 입력해주세요.');
   if (end < start) return alert('종료일이 시작일보다 빠를 수 없습니다.');
+  if (spanDays(start, end) > MAX_SPAN_DAYS) return alert('한 번에 최대 1년(366일)까지만 신청할 수 있습니다.' + NL + '날짜(특히 연도)를 확인해주세요.');
   if (half && isOffDay(start)) return alert('주말·공휴일·회사 휴무일에는 반차를 신청할 수 없습니다.' + (holidayName(start) ? '\n(' + holidayName(start) + ')' : ''));
   const days = half ? 0.5 : countWorkdays(start, end);
   if (days <= 0) return alert('근무일(주말·공휴일·회사 휴무일 제외)이 포함된 기간을 선택해주세요.');
   const reason = $('ap-reason').value.trim();
+  /* 같은 날 이미 신청(대기·승인)한 휴가가 있으면 막는다 — 겹쳐 신청하면 연차가 이중으로 차감된다 */
+  const dup = findOverlap(start, end, type, EDITING_LEAVE_ID);
+  if (dup) return alert('이미 신청한 휴가와 기간이 겹칩니다.' + NL + NL + dup.type + ' · ' + fmtDate(dup.startDate) + (dup.endDate !== dup.startDate ? ' ~ ' + fmtDate(dup.endDate) : '') + ' (' + dup.status + ')');
 
   if (EDITING_LEAVE_ID) {
     const l = (DB.leaves || []).find(x => x.id === EDITING_LEAVE_ID);
@@ -526,15 +584,15 @@ function renderMyLeaves() {
   $('my-leaves-body').innerHTML = rows.length ? rows.map(l => `
     <tr>
       <td>${l.status === '대기'
-        ? `<a href="#" onclick="event.preventDefault();openApplyModal('${l.id}')" style="color:var(--blue);text-decoration:underline;font-weight:600" title="클릭해서 수정">${esc(l.type)}</a>`
+        ? `<a href="#" onclick="event.preventDefault();openApplyModal('${jsq(l.id)}')" style="color:var(--blue);text-decoration:underline;font-weight:600" title="클릭해서 수정">${esc(l.type)}</a>`
         : esc(l.type)}</td>
       <td>${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''}</td>
-      <td>${l.days}일</td>
+      <td>${num(l.days)}일</td>
       <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.reason || '-')}</td>
       <td>${stBadge(l.status)}${l.status === '반려' && l.rejectReason ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px">${esc(l.rejectReason)}</div>` : ''}</td>
       <td style="white-space:nowrap">
-        <button class="btn btn-sm btn-outline-secondary" onclick="openLeaveForm('${l.id}')" title="신청서 보기/인쇄"><i class="bi bi-printer"></i></button>
-        ${l.status === '대기' ? `<button class="btn btn-sm btn-outline-danger" onclick="cancelLeave('${l.id}')">취소</button>` : ''}
+        <button class="btn btn-sm btn-outline-secondary" onclick="openLeaveForm('${jsq(l.id)}')" title="신청서 보기/인쇄"><i class="bi bi-printer"></i></button>
+        ${l.status === '대기' ? `<button class="btn btn-sm btn-outline-danger" onclick="cancelLeave('${jsq(l.id)}')">취소</button>` : ''}
       </td>
     </tr>`).join('') : `<tr><td colspan="6" class="empty-ul">신청 내역이 없습니다</td></tr>`;
 }
@@ -556,10 +614,14 @@ function cancelLeave(id) {
    브라우저 인쇄 대화상자의 "PDF로 저장"을 파일 다운로드로 쓴다.
    문서번호 형식: PTO + 신청일(YYYYMMDD) + '-' + 그 날짜의 신청 순번(2자리). */
 function genDocNo(createdAtIso) {
-  const d = String(createdAtIso).slice(0, 10).replace(/-/g, '');
+  const d = isoDay(createdAtIso).replace(/-/g, '');
   const prefix = 'PTO' + d + '-';
-  const n = (DB.leaves || []).filter(x => String(x.docNo || '').startsWith(prefix)).length + 1;
-  return prefix + pad(n, 2);
+  /* 개수+1 로 매기면 같은 날 신청 하나를 취소한 뒤 새로 신청할 때 이미 있는 번호와 겹친다 → 가장 큰 번호 +1 */
+  const n = (DB.leaves || []).reduce((m, x) => {
+    const t = String(x.docNo || '');
+    return t.startsWith(prefix) ? Math.max(m, parseInt(t.slice(prefix.length), 10) || 0) : m;
+  }, 0) + 1;
+  return prefix + pad(n);
 }
 function leaveFormHtml(l) {
   const p = (PROFILES || []).find(x => x.id === l.requesterId) || {};
@@ -609,7 +671,7 @@ function leaveFormHtml(l) {
 <table class="frm">
   <tr><th style="width:100px">문서번호</th><td colspan="5">${esc(l.docNo || '-')}</td></tr>
   <tr>
-    <th style="width:100px">신청일자</th><td style="width:130px">${fmtDate(l.createdAt)}</td>
+    <th style="width:100px">신청일자</th><td style="width:130px">${fmtDate(isoDay(l.createdAt))}</td>
     <th style="width:80px">신청자</th><td style="width:110px">${esc(l.requesterName)}</td>
     <th style="width:80px">부서</th><td>${esc(l.requesterDept || p.department || '-')}</td>
   </tr>
@@ -618,11 +680,11 @@ function leaveFormHtml(l) {
     <th>연락처</th><td colspan="3">${esc(l.requesterPhone || p.phone || '-')}</td>
   </tr>
   <tr><th>휴가구분</th><td colspan="5">${esc(l.type)}</td></tr>
-  <tr><th>휴가기간</th><td colspan="5">${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${l.days}일)</td></tr>
+  <tr><th>휴가기간</th><td colspan="5">${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''} (${num(l.days)}일)</td></tr>
   <tr><th>휴가사유</th><td colspan="5" class="reason">${esc(l.reason || '-')}</td></tr>
 </table>
 <div class="statement">위와 같이 휴가를 신청하오니 재가하여 주시기 바랍니다.</div>
-<div class="dateline">${String(l.createdAt).slice(0, 4)}년&nbsp;&nbsp;${num(String(l.createdAt).slice(5, 7))}월&nbsp;&nbsp;${num(String(l.createdAt).slice(8, 10))}일</div>
+<div class="dateline">${isoDay(l.createdAt).slice(0, 4)}년&nbsp;&nbsp;${num(isoDay(l.createdAt).slice(5, 7))}월&nbsp;&nbsp;${num(isoDay(l.createdAt).slice(8, 10))}일</div>
 <div class="company">주식회사 유로링크</div>
 </div>
 <script>
@@ -681,7 +743,7 @@ function renderCalendar() {
     return `<div class="cal-cell${cls}">
       <div class="d">${d}</div>
       ${hol ? `<span class="cal-hol${cmp ? ' cmp' : ''}" title="${esc(hol)}${cmp ? ' (회사 휴무)' : ''}">${esc(hol)}</span>` : ''}
-      ${hits.map(l => `<span class="cal-tag" title="${esc(l.requesterDept || '')} ${esc(l.requesterTitle || '')} ${esc(l.requesterName)} ${esc(l.type)}">${l.requesterDept ? esc(l.requesterDept) + ' · ' : ''}${esc(l.requesterName)}${l.requesterTitle ? ' ' + esc(l.requesterTitle) : ''}${HALF_TYPES.includes(l.type) ? '(' + esc(l.type[2]) + ')' : ''}</span>`).join('')}
+      ${hits.map(l => `<span class="cal-tag" title="${esc(l.requesterDept || '')} ${esc(l.requesterTitle || '')} ${esc(l.requesterName)} ${esc(l.type)}">${l.requesterDept ? esc(l.requesterDept) + ' · ' : ''}${esc(l.requesterName)}${l.requesterTitle ? ' ' + esc(l.requesterTitle) : ''}${HALF_TYPES.includes(l.type) ? '(' + esc(l.type.slice(0, 2)) + ')' : ''}</span>`).join('')}
     </div>`;
   }).join('');
   /* 이번 달 휴일 목록(좁은 화면에서는 칸 안 이름이 잘리므로) + 예상 계산 안내 */
@@ -705,12 +767,12 @@ function renderApprovals() {
       <td>${esc(l.requesterTitle || '-')}</td>
       <td>${esc(l.type)}</td>
       <td>${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''}</td>
-      <td>${l.days}일</td>
+      <td>${num(l.days)}일</td>
       <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.reason || '-')}</td>
-      <td>${fmtDate(l.createdAt)}</td>
+      <td>${fmtDate(isoDay(l.createdAt))}</td>
       <td>
-        <button class="btn btn-sm btn-success" onclick="decideLeave('${l.id}','승인')">승인</button>
-        <button class="btn btn-sm btn-outline-danger" onclick="decideLeave('${l.id}','반려')">반려</button>
+        <button class="btn btn-sm btn-success" onclick="decideLeave('${jsq(l.id)}','승인')">승인</button>
+        <button class="btn btn-sm btn-outline-danger" onclick="decideLeave('${jsq(l.id)}','반려')">반려</button>
       </td>
     </tr>`).join('') : `<tr><td colspan="9" class="empty-ul">대기중인 신청이 없습니다</td></tr>`;
 
@@ -722,13 +784,13 @@ function renderApprovals() {
       <td>${esc(l.requesterTitle || '-')}</td>
       <td>${esc(l.type)}</td>
       <td>${fmtDate(l.startDate)}${l.endDate !== l.startDate ? ' ~ ' + fmtDate(l.endDate) : ''}</td>
-      <td>${l.days}일</td>
+      <td>${num(l.days)}일</td>
       <td>${stBadge(l.status)}</td>
       <td>${esc(l.decidedBy || '-')}</td>
-      <td>${fmtDate(l.decidedAt)}</td>
+      <td>${fmtDate(isoDay(l.decidedAt))}</td>
       <td style="white-space:nowrap">
-        <button class="btn btn-sm btn-outline-secondary" onclick="openLeaveForm('${l.id}')" title="신청서 보기/인쇄"><i class="bi bi-printer"></i></button>
-        <button class="btn btn-sm btn-outline-warning" onclick="undecideLeave('${l.id}')" title="대기중으로 되돌리기">결정 취소</button>
+        <button class="btn btn-sm btn-outline-secondary" onclick="openLeaveForm('${jsq(l.id)}')" title="신청서 보기/인쇄"><i class="bi bi-printer"></i></button>
+        <button class="btn btn-sm btn-outline-warning" onclick="undecideLeave('${jsq(l.id)}')" title="대기중으로 되돌리기">결정 취소</button>
       </td>
     </tr>`).join('') : `<tr><td colspan="10" class="empty-ul">처리 이력이 없습니다</td></tr>`;
 }
@@ -738,7 +800,9 @@ function decideLeave(id, decision) {
   if (!row) return;
   let reason = '';
   if (decision === '반려') {
-    reason = prompt('반려 사유를 입력해주세요(선택):') || '';
+    const ans = prompt('반려 사유를 입력해주세요(선택):');
+    if (ans === null) return;                 // 취소를 누르면 반려하지 않는다
+    reason = ans.trim();
   }
   row.status = decision; row.decidedBy = ME.display_name || ME.email; row.decidedTitle = ME.job_title || ''; row.decidedByEmail = ME.email || '';
   row.decidedAt = new Date().toISOString(); row.rejectReason = reason;
@@ -774,7 +838,7 @@ function renderEmployees() {
       <td>${remain == null ? '-' : remain + '일'}</td>
       <td>${num(p.adjust_days) >= 0 ? '+' : ''}${num(p.adjust_days)}</td>
       <td>${p.active === false ? '<span class="badge-st no">차단</span>' : '<span class="badge-st ok">활성</span>'}</td>
-      <td><button class="btn btn-sm btn-outline-secondary" onclick="openEmpModal('${p.id}')"><i class="bi bi-pencil"></i></button></td>
+      <td><button class="btn btn-sm btn-outline-secondary" onclick="openEmpModal('${jsq(p.id)}')"><i class="bi bi-pencil"></i></button></td>
     </tr>`;
   }).join('') : `<tr><td colspan="11" class="empty-ul">직원이 없습니다</td></tr>`;
 }
@@ -806,11 +870,17 @@ async function saveEmp() {
     role: $('em-role').value,
     active: $('em-active').checked
   };
+  /* 본인 계정의 관리자 권한을 내리거나 차단하면 아무도 이 화면을 쓸 수 없게 될 수 있다 */
+  if (id === ME.id && (patch.role !== 'admin' || !patch.active)) {
+    return alert('본인 계정의 관리자 권한을 해제하거나 계정을 차단할 수 없습니다.' + NL + '다른 관리자 계정으로 변경해주세요.');
+  }
   if (isRemote()) {
     syncing(true);
-    const { error } = await SB.from('ul_profiles').update(patch).eq('id', id);
+    /* .select() 로 실제 바뀐 행을 돌려받는다 — 권한 때문에 0건이 바뀌어도 오류가 안 나서 '저장되었습니다'만 뜨는 것을 막는다 */
+    const { data: changed, error } = await SB.from('ul_profiles').update(patch).eq('id', id).select('id');
     syncing(false);
     if (error) { toast('저장 실패: ' + error.message); return; }
+    if (!changed || !changed.length) { toast('저장되지 않았습니다 (권한을 확인해주세요)'); return; }
     Object.assign(p, patch);
   } else {
     Object.assign(p, patch);
@@ -879,7 +949,7 @@ function renderCompanyHolidays() {
     const a = g.dates[0], b = g.dates[g.dates.length - 1];
     return '<tr' + (b < td ? ' style="opacity:.55"' : '') + '><td>' + fmtDate(a) + (b !== a ? ' ~ ' + fmtDate(b) : '') + '</td>'
       + '<td>' + esc(g.name) + '</td><td>' + g.dates.length + '일</td><td>' + esc(g.by || '-') + '</td>'
-      + '<td><button class="btn btn-sm btn-outline-danger" onclick="removeCompanyHoliday(\'' + esc(g.key) + '\')">삭제</button></td></tr>';
+      + '<td><button class="btn btn-sm btn-outline-danger" onclick="removeCompanyHoliday(\'' + jsq(g.key) + '\')">삭제</button></td></tr>';
   }).join('') : '<tr><td colspan="5" class="empty-ul">등록된 회사 휴무일이 없습니다</td></tr>';
   const miss = MISSING.has('holidays');
   $('ch-warn').style.display = miss ? '' : 'none';

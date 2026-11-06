@@ -191,3 +191,69 @@ create policy ul_ch_update on ul_company_holidays
   with check (ul_is_active() and ul_is_admin());
 create policy ul_ch_delete on ul_company_holidays
   for delete to authenticated using (ul_is_active() and ul_is_admin());
+
+-- ───────────────────────────────────────────────────────────────
+-- 4. 보안 보강 (2026-11 점검) — 연차 신청 데이터 검증 + 본인 신청만 + 승인/반려는 관리자만
+--    ⚠ 이 부분을 실행하기 전까지는 화면에서만 막혀 있을 뿐, 직접 서버 API 를 호출하면
+--      · 일반 직원이 자기 신청을 스스로 '승인'으로 바꾸거나
+--      · 남의 이름(requesterId)으로 신청을 만들 수 있다.
+--      · 신청 id/일수 칸에 스크립트를 넣어 관리자 화면을 공격하는 것도 가능하다.
+--    관리자(SQL Editor/service_role, auth.uid() 가 NULL)는 그대로 통과한다. 여러 번 실행해도 안전.
+-- ───────────────────────────────────────────────────────────────
+drop policy if exists ul_leaves_insert on ul_leaves;
+create policy ul_leaves_insert on ul_leaves
+  for insert to authenticated
+  with check (ul_is_active() and (ul_is_admin() or data->>'requesterId' = auth.uid()::text));
+
+create or replace function ul_guard_leave()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare adm boolean := (auth.uid() is null) or ul_is_admin();
+begin
+  -- 형식 검증: 화면 코드가 그대로 HTML/onclick 에 끼워 넣는 값이라 모양이 정해져 있어야 한다
+  if new.id !~ '^[A-Za-z0-9_-]{1,64}$' then
+    raise exception '잘못된 신청 번호입니다';
+  end if;
+  if coalesce(new.data->>'status', '') not in ('대기', '승인', '반려') then
+    raise exception '잘못된 상태값입니다';
+  end if;
+  if coalesce(new.data->>'startDate', '') !~ '^\d{4}-\d{2}-\d{2}$'
+     or coalesce(new.data->>'endDate', '') !~ '^\d{4}-\d{2}-\d{2}$' then
+    raise exception '날짜 형식이 올바르지 않습니다';
+  end if;
+  if jsonb_typeof(new.data->'days') is distinct from 'number' then
+    raise exception '일수 형식이 올바르지 않습니다';
+  end if;
+
+  if not adm then
+    if tg_op = 'INSERT' then
+      if new.data->>'requesterId' is distinct from auth.uid()::text then
+        raise exception '본인 이름으로만 신청할 수 있습니다';
+      end if;
+      if new.data->>'status' <> '대기' then
+        raise exception '신청은 대기 상태로만 만들 수 있습니다';
+      end if;
+    else
+      if old.data->>'requesterId' is distinct from new.data->>'requesterId' then
+        raise exception '신청자를 바꿀 수 없습니다';
+      end if;
+      -- 이미 처리된(승인/반려) 신청은 문서번호 소급 부여 외에는 건드릴 수 없다
+      if old.data->>'status' <> '대기' then
+        if (old.data - 'docNo') is distinct from (new.data - 'docNo') then
+          raise exception '이미 처리된 신청은 수정할 수 없습니다';
+        end if;
+      elsif new.data->>'status' <> '대기' then
+        raise exception '승인/반려는 관리자만 할 수 있습니다';
+      end if;
+    end if;
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists ul_leaves_guard on ul_leaves;
+create trigger ul_leaves_guard
+  before insert or update on ul_leaves
+  for each row execute function ul_guard_leave();

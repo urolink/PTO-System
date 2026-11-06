@@ -159,12 +159,20 @@ Deno.serve(async (req) => {
   let body: { to?: string[]; subject?: string; html?: string; fromName?: string; replyTo?: string } = {};
   try { body = await req.json(); } catch { return json({ error: '잘못된 요청입니다' }, 400); }
 
-  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  const to = Array.isArray(body.to) ? body.to.filter(a => EMAIL_RE.test(String(a))).slice(0, 5) : [];
+  const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+  const cand = Array.isArray(body.to) ? body.to.map(a => String(a)).filter(a => EMAIL_RE.test(a)).slice(0, 5) : [];
+  // 받는 사람은 '이 시스템의 활성 직원'으로만 제한한다. 안 그러면 로그인한 누구든 회사 메일 계정으로
+  // 임의의 외부 주소에 임의의 내용을 보낼 수 있다(스팸·피싱 중계).
+  const { data: staff } = cand.length
+    ? await asUser.from('ul_profiles').select('email').eq('active', true).in('email', cand)
+    : { data: [] };
+  const okSet = new Set((staff ?? []).map((r: { email: string | null }) => String(r.email).toLowerCase()));
+  const to = cand.filter(a => okSet.has(a.toLowerCase()));
   const subject = String(body.subject ?? '').slice(0, 200);
   const html = String(body.html ?? '').slice(0, 5000);
   const fromName = String(body.fromName ?? '').slice(0, 80);
-  const replyTo = body.replyTo && EMAIL_RE.test(String(body.replyTo)) ? String(body.replyTo) : '';
+  // 답장 주소는 '호출한 본인' 것으로만 — 남의 주소로 답장이 가도록 위조하지 못하게 한다
+  const replyTo = caller.email && EMAIL_RE.test(caller.email) ? caller.email : '';
   if (!to.length) return json({ error: '받는 사람이 없습니다' }, 400);
   if (!subject || !html) return json({ error: '제목/내용이 없습니다' }, 400);
 
