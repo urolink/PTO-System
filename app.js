@@ -6,7 +6,7 @@
 /* ───────────────────────── 1. 상수 ───────────────────────── */
 const LS_KEY = 'urolink_leave_v1';
 /* 배포 버전 — index.html 의 ?v= 값과 version.json 과 반드시 동일하게 유지 */
-const APP_VERSION = '20261214b';
+const APP_VERSION = '20261214c';
 
 const NL = String.fromCharCode(10);   // alert/confirm 문구의 줄바꿈
 const HALF_TYPES = ['오전반차', '오후반차'];
@@ -378,7 +378,7 @@ function renderDashboard() {
     <div class="wt-hero">
       <div class="l">내 올해 잔여 연차</div>
       <b style="${remain != null && remain < 0 ? 'color:#dc2626' : ''}">${remain == null ? '-' : remain}</b>
-      <div class="s">입사일 미등록이면 관리자에게 요청해주세요</div>
+      <div class="s">${remain == null ? '입사일이 등록되지 않았습니다. 관리자에게 요청해주세요' : (remain < 0 ? '발생 연차보다 더 사용(신청)한 상태입니다' : '&nbsp;')}</div>
     </div>
     <div class="wt-fact"><div class="l">입사일</div><b style="font-size:16px">${ME.hire_date ? fmtDate(ME.hire_date) : '미등록'}</b><div class="s">&nbsp;</div></div>
     <div class="wt-fact"><div class="l">발생</div><b>${granted}</b><div class="s">일</div></div>
