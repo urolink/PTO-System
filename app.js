@@ -6,7 +6,7 @@
 /* ───────────────────────── 1. 상수 ───────────────────────── */
 const LS_KEY = 'urolink_leave_v1';
 /* 배포 버전 — index.html 의 ?v= 값과 version.json 과 반드시 동일하게 유지 */
-const APP_VERSION = '20261214a';
+const APP_VERSION = '20261214b';
 
 const NL = String.fromCharCode(10);   // alert/confirm 문구의 줄바꿈
 const HALF_TYPES = ['오전반차', '오후반차'];
@@ -377,7 +377,7 @@ function renderDashboard() {
   $('dash-band').innerHTML = `
     <div class="wt-hero">
       <div class="l">내 올해 잔여 연차</div>
-      <b>${remain == null ? '-' : remain}</b>
+      <b style="${remain != null && remain < 0 ? 'color:#dc2626' : ''}">${remain == null ? '-' : remain}</b>
       <div class="s">입사일 미등록이면 관리자에게 요청해주세요</div>
     </div>
     <div class="wt-fact"><div class="l">입사일</div><b style="font-size:16px">${ME.hire_date ? fmtDate(ME.hire_date) : '미등록'}</b><div class="s">&nbsp;</div></div>
@@ -538,8 +538,14 @@ function applyDaysRecalc() {
   }
   $('ap-days-view').textContent = days;
   $('ap-hol-note').textContent = note;
+  /* 신청 후 잔여 — 이미 낸 대기중 신청과 이번 신청 일수까지 뺀 값. 모자라면 마이너스로 빨갛게 보인다 */
   const remain = ME.hire_date ? remainingDays(ME) : null;
-  $('ap-remain-view').textContent = remain == null ? '-' : remain;
+  const pend = (DB.leaves || []).filter(l => l.requesterId === ME.id && l.status === '대기' && l.id !== EDITING_LEAVE_ID && DEDUCT_TYPES.includes(l.type))
+    .reduce((t, l) => t + num(l.days), 0);
+  const after = remain == null ? null : remain - pend - (DEDUCT_TYPES.includes(type) ? days : 0);
+  const rv = $('ap-remain-view');
+  rv.textContent = after == null ? '-' : after;
+  rv.style.color = after != null && after < 0 ? '#dc2626' : '';
 }
 /* 내 신청(반려 제외) 중 이 기간과 겹치는 것. 오전반차+오후반차처럼 같은 날 서로 다른 반차는 겹치지 않는다. */
 function findOverlap(start, end, type, ignoreId) {
