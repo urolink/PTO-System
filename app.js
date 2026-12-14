@@ -6,7 +6,7 @@
 /* ───────────────────────── 1. 상수 ───────────────────────── */
 const LS_KEY = 'urolink_leave_v1';
 /* 배포 버전 — index.html 의 ?v= 값과 version.json 과 반드시 동일하게 유지 */
-const APP_VERSION = '20261106a';
+const APP_VERSION = '20261214a';
 
 const NL = String.fromCharCode(10);   // alert/confirm 문구의 줄바꿈
 const HALF_TYPES = ['오전반차', '오후반차'];
@@ -215,7 +215,16 @@ async function pullRemote(seq) {
   DB = next;
   fixShape();
   CMP_MAP = null;
-  if (!pf.error) PROFILES = pf.data || [];
+  if (!pf.error) {
+    PROFILES = pf.data || [];
+    /* 관리자가 입사일·수동조정·부서 등을 바꿨으면 내 정보(ME)도 새로 반영 — 안 그러면 다시 로그인할 때까지 대시보드 잔여 연차가 옛 값으로 보인다.
+       차단됐거나 권한이 바뀐 경우는 화면 상태가 어긋나므로 새로 고쳐 다시 로그인하게 한다. */
+    const mine = ME && PROFILES.find(x => x.id === ME.id);
+    if (mine) {
+      if (mine.active === false || mine.role !== ME.role) { setTimeout(() => location.reload(), 300); }
+      else Object.assign(ME, mine);
+    }
+  }
   SHADOW = clone(DB);
   return true;
 }
@@ -505,6 +514,12 @@ function countWorkdays(s, e) {
   let n = 0;
   for (let d = new Date(a); d <= b; d.setDate(d.getDate() + 1)) if (!isOffDay(ymd(d))) n++;
   return n;
+}
+/* 시작일을 바꿨는데 종료일이 그보다 빠르면 종료일을 시작일에 맞춘다(0일로 계산돼 신청이 안 되는 혼란 방지) */
+function applyStartChange() {
+  const s = $('ap-start').value, e = $('ap-end').value;
+  if (s && (!e || e < s)) $('ap-end').value = s;
+  applyDaysRecalc();
 }
 function applyDaysRecalc() {
   const type = $('ap-type').value, s = $('ap-start').value;
